@@ -1,0 +1,25 @@
+# Secrets & Environment Variables - NEVER COMMIT
+.env
+.env.local
+*.env
+*.pem
+*.key
+
+# Dependencies & Environments
+node_modules/
+venv/
+.venv/
+__pycache__/
+
+# Build outputs
+dist/
+build/
+out/
+.next/
+
+# Logs & Temporary files
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

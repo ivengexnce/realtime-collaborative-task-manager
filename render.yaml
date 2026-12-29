@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: realtime-taskmanager-api
+    env: node
+    region: oregon
+    plan: free
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: node src/server.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+      - key: FRONTEND_URL
+        value: https://taskmanager-client.vercel.app
