@@ -39,7 +39,7 @@ app.post('/api/tasks', (req, res) => {
   const sanitizedTask = {
     id: String(Date.now()),
     title: title.trim().slice(0, 250),
-    status: ['Todo', 'In Progress', 'Done'].includes(status) ? status : 'Todo',
+    status: ['Todo', 'In Progress', 'Review', 'Done'].includes(status) ? status : 'Todo',
     priority: ['Low', 'Medium', 'High', 'Critical'].includes(priority) ? priority : 'Medium',
     project_id: String(project_id).trim().slice(0, 50),
     created_at: new Date()
