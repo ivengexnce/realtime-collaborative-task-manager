@@ -88,3 +88,27 @@ module.exports = {
   authenticateHttp,
   authenticateSocket
 };
+
+
+/**
+ * Checks whether an authenticated user belongs to the target project.
+ * Prevents OWASP API1 (BOLA) by verifying project-level membership.
+ */
+
+function hasProjectAccess(user, projectId) {
+    if (!user || !Array.isArray(user.projects) || !projectId) {
+        return false
+    }
+
+    const normalizedProjectId = String(projectId).trim()
+    return user.projects.includes(normalizedProjectId);
+} 
+
+module.exports = {
+    verifyToken,
+    authenticateHttp,
+    authenticateSocket,
+    hasProjectAccess
+};
+
+
