@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { io, Socket } from 'socket.io-client';
-import { CheckCircle2, Clock, AlertCircle, Plus, Users, Zap, Trash2, Search, Radio } from 'lucide-react';
+import { CheckCircle2, Clock, AlertCircle, Plus, Users, Zap, Trash2, Search, Radio, X } from 'lucide-react';
 
 interface Task {
   id: string;
@@ -8,6 +8,11 @@ interface Task {
   status: 'Todo' | 'In Progress' | 'Review' | 'Done';
   priority: 'Low' | 'Medium' | 'High' | 'Critical';
   project_id: string;
+}
+
+interface ToastState {
+  id: number;
+  message: string;
 }
 
 const SOCKET_URL = (import.meta as unknown as { env?: { VITE_API_URL?: string } }).env?.VITE_API_URL || '';
@@ -39,6 +44,28 @@ export const App: React.FC = () => {
   const [newPriority, setNewPriority] = useState<Task['priority']>('Medium');
   const [search, setSearch] = useState('');
   const [onlineUsers, setOnlineUsers] = useState<string[]>(['You']);
+  // UX: Non-blocking accessible toast state for optimistic rollback alerts
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showRollbackToast = (message: string) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ id: Date.now(), message });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 5000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   // Persist & broadcast across browser tabs even without external Socket.io server
   useEffect(() => {
@@ -127,18 +154,30 @@ export const App: React.FC = () => {
         if (!res.ok) throw new Error('Server update failed');
         socket?.emit('task:update', { projectId: room, task: { id: taskId, status: newStatus } });
       } catch {
+        // UX: Roll back UI & notify user instead of failing silently
         setTasks(previousTasks);
+        broadcastLocal(previousTasks);
+        showRollbackToast('Failed to update task status. Changes were reverted.');
       }
     }
   };
 
   const deleteTask = async (taskId: string) => {
+    const previousTasks = [...tasks];
     const nextTasks = tasks.filter(t => t.id !== taskId);
     setTasks(nextTasks);
     broadcastLocal(nextTasks);
 
     if (SOCKET_URL && connected) {
-      fetch(`${SOCKET_URL}/api/tasks/${taskId}`, { method: 'DELETE' }).catch(() => {});
+      try {
+        const res = await fetch(`${SOCKET_URL}/api/tasks/${taskId}`, { method: 'DELETE' });
+        if (!res.ok) throw new Error('Server delete failed');
+      } catch {
+        // UX: Restore deleted task & notify user on network/server failure
+        setTasks(previousTasks);
+        broadcastLocal(previousTasks);
+        showRollbackToast('Failed to delete task. The task has been restored.');
+      }
     }
   };
 
@@ -146,6 +185,7 @@ export const App: React.FC = () => {
     e.preventDefault();
     if (!newTaskTitle.trim()) return;
 
+    const previousTasks = [...tasks];
     const newTask: Task = {
       id: `task-${Date.now()}`,
       title: newTaskTitle.trim(),
@@ -166,11 +206,15 @@ export const App: React.FC = () => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(newTask)
         });
-        if (res.ok) {
-          const created = await res.json();
-          setTasks(prev => prev.map(t => (t.id === newTask.id ? created : t)));
-        }
-      } catch {}
+        if (!res.ok) throw new Error('Server create failed');
+        const created = await res.json();
+        setTasks(prev => prev.map(t => (t.id === newTask.id ? created : t)));
+      } catch {
+        // UX: Revert optimistic creation & notify user on failure
+        setTasks(previousTasks);
+        broadcastLocal(previousTasks);
+        showRollbackToast('Failed to create task. Changes were reverted.');
+      }
     }
   };
 
@@ -318,6 +362,28 @@ export const App: React.FC = () => {
           );
         })}
       </main>
+
+      {/* Accessible, non-blocking optimistic rollback notification */}
+      {toast && (
+        <div
+          key={toast.id}
+          role="alert"
+          aria-live="assertive"
+          aria-atomic="true"
+          className="fixed bottom-5 right-5 z-50 pointer-events-auto max-w-sm w-full bg-rose-950/95 border border-rose-700 text-rose-100 rounded-xl shadow-2xl shadow-black/50 px-4 py-3 flex items-start gap-3"
+        >
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="text-xs leading-relaxed flex-1">{toast.message}</p>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss notification"
+            className="text-rose-300 hover:text-white transition"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
     </div>
   );
 };
