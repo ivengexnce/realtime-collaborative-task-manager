@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { io, Socket } from 'socket.io-client';
-import { CheckCircle2, Clock, AlertCircle, Plus, Users, Zap, Trash2, Search, Radio } from 'lucide-react';
+import { CheckCircle2, Clock, AlertCircle, Plus, Users, Zap, Trash2, Search, Radio, X } from 'lucide-react';
 
 interface Task {
   id: string;
@@ -10,10 +10,16 @@ interface Task {
   project_id: string;
 }
 
+interface ToastState {
+  id: number;
+  message: string;
+}
+
 const SOCKET_URL = (import.meta as unknown as { env?: { VITE_API_URL?: string } }).env?.VITE_API_URL || '';
 const COLUMNS: Task['status'][] = ['Todo', 'In Progress', 'Review', 'Done'];
 const ROOMS = ['eng-team', 'ai-squad', 'design-ops'];
 const STORAGE_KEY = 'rt_collab_tasks_v1';
+const REQUEST_TIMEOUT_MS = 8000;
 
 const DEFAULT_TASKS: Task[] = [
   { id: '1', title: 'Implement Redis Refresh Token Rotation', status: 'In Progress', priority: 'High', project_id: 'eng-team' },
@@ -22,6 +28,17 @@ const DEFAULT_TASKS: Task[] = [
   { id: '4', title: 'Benchmark 4-bit QLoRA Memory Footprint', status: 'Review', priority: 'High', project_id: 'ai-squad' },
   { id: '5', title: 'Audit Glassmorphism Dark Theme Tokens', status: 'In Progress', priority: 'Low', project_id: 'design-ops' },
 ];
+
+// Helper to abort stalled fetch requests so optimistic rollbacks always run
+async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
 
 export const App: React.FC = () => {
   const [room, setRoom] = useState<string>('eng-team');
@@ -39,6 +56,28 @@ export const App: React.FC = () => {
   const [newPriority, setNewPriority] = useState<Task['priority']>('Medium');
   const [search, setSearch] = useState('');
   const [onlineUsers, setOnlineUsers] = useState<string[]>(['You']);
+  // UX: Non-blocking accessible toast state for optimistic rollback alerts
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showRollbackToast = (message: string) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ id: Date.now(), message });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 5000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   // Persist & broadcast across browser tabs even without external Socket.io server
   useEffect(() => {
@@ -112,65 +151,103 @@ export const App: React.FC = () => {
   }, [tasks, room, search]);
 
   const updateTaskStatus = async (taskId: string, newStatus: Task['status']) => {
-    const previousTasks = [...tasks];
-    const nextTasks = tasks.map(t => (t.id === taskId ? { ...t, status: newStatus } : t));
-    setTasks(nextTasks);
-    broadcastLocal(nextTasks);
+    const previousTask = tasks.find(t => t.id === taskId);
+    if (!previousTask) return;
+
+    setTasks(prev => {
+      const next = prev.map(t => (t.id === taskId ? { ...t, status: newStatus } : t));
+      broadcastLocal(next);
+      return next;
+    });
 
     if (SOCKET_URL && connected) {
       try {
-        const res = await fetch(`${SOCKET_URL}/api/tasks/${taskId}`, {
+        const res = await fetchWithTimeout(`${SOCKET_URL}/api/tasks/${taskId}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ status: newStatus })
         });
         if (!res.ok) throw new Error('Server update failed');
-        socket?.emit('task:update', { projectId: room, task: { id: taskId, status: newStatus } });
+        socket?.emit('task:update', { projectId: room, task: { id: taskId, status: newStatus, project_id: room } });
       } catch {
-        setTasks(previousTasks);
+        // UX: Roll back only this specific task so concurrent updates are preserved
+        setTasks(prev => {
+          const next = prev.map(t => (t.id === taskId ? { ...t, status: previousTask.status } : t));
+          broadcastLocal(next);
+          return next;
+        });
+        showRollbackToast('Failed to update task status. Changes were reverted.');
       }
     }
   };
 
   const deleteTask = async (taskId: string) => {
-    const nextTasks = tasks.filter(t => t.id !== taskId);
-    setTasks(nextTasks);
-    broadcastLocal(nextTasks);
+    const deletedTask = tasks.find(t => t.id === taskId);
+    if (!deletedTask) return;
+
+    setTasks(prev => {
+      const next = prev.filter(t => t.id !== taskId);
+      broadcastLocal(next);
+      return next;
+    });
 
     if (SOCKET_URL && connected) {
-      fetch(`${SOCKET_URL}/api/tasks/${taskId}`, { method: 'DELETE' }).catch(() => {});
+      try {
+        const res = await fetchWithTimeout(`${SOCKET_URL}/api/tasks/${taskId}`, { method: 'DELETE' });
+        if (!res.ok) throw new Error('Server delete failed');
+      } catch {
+        // UX: Restore only the deleted task so concurrent changes are preserved
+        setTasks(prev => {
+          if (prev.some(t => t.id === deletedTask.id)) return prev;
+          const next = [...prev, deletedTask];
+          broadcastLocal(next);
+          return next;
+        });
+        showRollbackToast('Failed to delete task. The task has been restored.');
+      }
     }
   };
 
   const addTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTaskTitle.trim()) return;
+    const submittedTitle = newTaskTitle.trim();
+    if (!submittedTitle) return;
 
     const newTask: Task = {
       id: `task-${Date.now()}`,
-      title: newTaskTitle.trim(),
+      title: submittedTitle,
       status: 'Todo',
       priority: newPriority,
       project_id: room
     };
 
-    const nextTasks = [...tasks, newTask];
-    setTasks(nextTasks);
-    broadcastLocal(nextTasks);
+    setTasks(prev => {
+      const next = [...prev, newTask];
+      broadcastLocal(next);
+      return next;
+    });
     setNewTaskTitle('');
 
     if (SOCKET_URL && connected) {
       try {
-        const res = await fetch(`${SOCKET_URL}/api/tasks`, {
+        const res = await fetchWithTimeout(`${SOCKET_URL}/api/tasks`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(newTask)
         });
-        if (res.ok) {
-          const created = await res.json();
-          setTasks(prev => prev.map(t => (t.id === newTask.id ? created : t)));
-        }
-      } catch {}
+        if (!res.ok) throw new Error('Server create failed');
+        const created = await res.json();
+        setTasks(prev => prev.map(t => (t.id === newTask.id ? created : t)));
+      } catch {
+        // UX: Remove only the failed optimistic task and restore the input title
+        setTasks(prev => {
+          const next = prev.filter(t => t.id !== newTask.id);
+          broadcastLocal(next);
+          return next;
+        });
+        setNewTaskTitle(prev => (prev ? prev : submittedTitle));
+        showRollbackToast('Failed to create task. Changes were reverted.');
+      }
     }
   };
 
@@ -318,6 +395,28 @@ export const App: React.FC = () => {
           );
         })}
       </main>
+
+      {/* Accessible, non-blocking optimistic rollback notification */}
+      {toast && (
+        <div
+          key={toast.id}
+          role="alert"
+          aria-live="assertive"
+          aria-atomic="true"
+          className="fixed bottom-5 right-5 z-50 pointer-events-auto max-w-sm w-full bg-rose-950/95 border border-rose-700 text-rose-100 rounded-xl shadow-2xl shadow-black/50 px-4 py-3 flex items-start gap-3"
+        >
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="text-xs leading-relaxed flex-1">{toast.message}</p>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss notification"
+            className="text-rose-300 hover:text-white transition"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
     </div>
   );
 };
