@@ -32,11 +32,15 @@ let mockTasks = [
 app.get('/api/tasks', authenticateHttp, (req, res) => {
   const { project_id } = req.query;
 
-  if (project_id) {
-    if (!hasProjectAccess(req.user, project_id)) {
+  if (project_id !== undefined) {
+    if (typeof project_id !== 'string' || !project_id.trim()) {
+      return res.status(400).json({ error: 'project_id must be a non-empty string' });
+    }
+    const normalizedProjectId = project_id.trim();
+    if (!hasProjectAccess(req.user, normalizedProjectId)) {
       return res.status(403).json({ error: 'Forbidden: no access to this project' });
     }
-    return res.json(mockTasks.filter(t => t.project_id === String(project_id).trim()));
+    return res.json(mockTasks.filter(t => t.project_id === normalizedProjectId));
   }
 
   const allowedTasks = mockTasks.filter(t => hasProjectAccess(req.user, t.project_id || 'default'));
@@ -45,9 +49,19 @@ app.get('/api/tasks', authenticateHttp, (req, res) => {
 
 // Security: Require valid JWT and verify membership before creating a task in the project
 app.post('/api/tasks', authenticateHttp, (req, res) => {
-  const { title, status = 'Todo', priority = 'Medium', project_id = 'default' } = req.body;
+  const { title, status = 'Todo', priority = 'Medium' } = req.body;
+  const rawProjectId = Object.prototype.hasOwnProperty.call(req.body, 'project_id')
+    ? req.body.project_id
+    : 'default';
 
-  if (!hasProjectAccess(req.user, project_id)) {
+  // Reject falsy or non-string project_id values (e.g. "", null, false)
+  if (typeof rawProjectId !== 'string' || !rawProjectId.trim()) {
+    return res.status(400).json({ error: 'project_id must be a non-empty string' });
+  }
+
+  const normalizedProjectId = rawProjectId.trim().slice(0, 50);
+
+  if (!hasProjectAccess(req.user, normalizedProjectId)) {
     return res.status(403).json({ error: 'Forbidden: no access to this project' });
   }
 
@@ -60,7 +74,7 @@ app.post('/api/tasks', authenticateHttp, (req, res) => {
     title: title.trim().slice(0, 250),
     status: ['Todo', 'In Progress', 'Review', 'Done'].includes(status) ? status : 'Todo',
     priority: ['Low', 'Medium', 'High', 'Critical'].includes(priority) ? priority : 'Medium',
-    project_id: String(project_id).trim().slice(0, 50),
+    project_id: normalizedProjectId,
     created_at: new Date()
   };
 
@@ -69,7 +83,7 @@ app.post('/api/tasks', authenticateHttp, (req, res) => {
   res.status(201).json(sanitizedTask);
 });
 
-// Security: Require valid JWT and verify membership for both source and target project
+// Security: Require valid JWT, verify source & destination project membership, and prevent ID overwrites
 app.put('/api/tasks/:id', authenticateHttp, (req, res) => {
   const { id } = req.params;
   const index = mockTasks.findIndex(t => t.id === id);
@@ -77,19 +91,57 @@ app.put('/api/tasks/:id', authenticateHttp, (req, res) => {
     return res.status(404).json({ error: 'Task not found' });
   }
 
-  const targetProjectId = mockTasks[index].project_id || 'default';
-  if (!hasProjectAccess(req.user, targetProjectId)) {
+  const currentTask = mockTasks[index];
+  const currentProjectId = currentTask.project_id || 'default';
+  if (!hasProjectAccess(req.user, currentProjectId)) {
     return res.status(403).json({ error: 'Forbidden: no access to this project' });
   }
 
-  // Security: Prevent moving a task into a project the user does not belong to
-  if (req.body.project_id && !hasProjectAccess(req.user, req.body.project_id)) {
-    return res.status(403).json({ error: 'Forbidden: cannot move task to an unauthorized project' });
+  let nextProjectId = currentProjectId;
+
+  // Reject falsy destination project_id and authorize before storing or broadcasting
+  if (Object.prototype.hasOwnProperty.call(req.body, 'project_id')) {
+    if (typeof req.body.project_id !== 'string' || !req.body.project_id.trim()) {
+      return res.status(400).json({ error: 'project_id must be a non-empty string' });
+    }
+    const candidateProjectId = req.body.project_id.trim().slice(0, 50);
+    if (!hasProjectAccess(req.user, candidateProjectId)) {
+      return res.status(403).json({ error: 'Forbidden: cannot move task to an unauthorized project' });
+    }
+    nextProjectId = candidateProjectId;
   }
 
-  mockTasks[index] = { ...mockTasks[index], ...req.body };
-  io.to(`project:${mockTasks[index].project_id || 'default'}`).emit('task:updated', mockTasks[index]);
-  res.json(mockTasks[index]);
+  // Only allow safe fields to be updated; never allow client to overwrite task id
+  const updatedTask = {
+    ...currentTask,
+    id: currentTask.id,
+    project_id: nextProjectId
+  };
+
+  if (req.body.title !== undefined) {
+    if (typeof req.body.title !== 'string' || !req.body.title.trim() || req.body.title.length > 250) {
+      return res.status(400).json({ error: 'Valid title between 1 and 250 characters is required' });
+    }
+    updatedTask.title = req.body.title.trim().slice(0, 250);
+  }
+
+  if (req.body.status !== undefined) {
+    if (!['Todo', 'In Progress', 'Review', 'Done'].includes(req.body.status)) {
+      return res.status(400).json({ error: 'Invalid status value' });
+    }
+    updatedTask.status = req.body.status;
+  }
+
+  if (req.body.priority !== undefined) {
+    if (!['Low', 'Medium', 'High', 'Critical'].includes(req.body.priority)) {
+      return res.status(400).json({ error: 'Invalid priority value' });
+    }
+    updatedTask.priority = req.body.priority;
+  }
+
+  mockTasks[index] = updatedTask;
+  io.to(`project:${updatedTask.project_id}`).emit('task:updated', updatedTask);
+  res.json(updatedTask);
 });
 
 // Security: Require valid JWT and verify project membership before deleting the task

@@ -19,6 +19,7 @@ const SOCKET_URL = (import.meta as unknown as { env?: { VITE_API_URL?: string } 
 const COLUMNS: Task['status'][] = ['Todo', 'In Progress', 'Review', 'Done'];
 const ROOMS = ['eng-team', 'ai-squad', 'design-ops'];
 const STORAGE_KEY = 'rt_collab_tasks_v1';
+const REQUEST_TIMEOUT_MS = 8000;
 
 const DEFAULT_TASKS: Task[] = [
   { id: '1', title: 'Implement Redis Refresh Token Rotation', status: 'In Progress', priority: 'High', project_id: 'eng-team' },
@@ -27,6 +28,17 @@ const DEFAULT_TASKS: Task[] = [
   { id: '4', title: 'Benchmark 4-bit QLoRA Memory Footprint', status: 'Review', priority: 'High', project_id: 'ai-squad' },
   { id: '5', title: 'Audit Glassmorphism Dark Theme Tokens', status: 'In Progress', priority: 'Low', project_id: 'design-ops' },
 ];
+
+// Helper to abort stalled fetch requests so optimistic rollbacks always run
+async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
 
 export const App: React.FC = () => {
   const [room, setRoom] = useState<string>('eng-team');
@@ -139,43 +151,58 @@ export const App: React.FC = () => {
   }, [tasks, room, search]);
 
   const updateTaskStatus = async (taskId: string, newStatus: Task['status']) => {
-    const previousTasks = [...tasks];
-    const nextTasks = tasks.map(t => (t.id === taskId ? { ...t, status: newStatus } : t));
-    setTasks(nextTasks);
-    broadcastLocal(nextTasks);
+    const previousTask = tasks.find(t => t.id === taskId);
+    if (!previousTask) return;
+
+    setTasks(prev => {
+      const next = prev.map(t => (t.id === taskId ? { ...t, status: newStatus } : t));
+      broadcastLocal(next);
+      return next;
+    });
 
     if (SOCKET_URL && connected) {
       try {
-        const res = await fetch(`${SOCKET_URL}/api/tasks/${taskId}`, {
+        const res = await fetchWithTimeout(`${SOCKET_URL}/api/tasks/${taskId}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ status: newStatus })
         });
         if (!res.ok) throw new Error('Server update failed');
-        socket?.emit('task:update', { projectId: room, task: { id: taskId, status: newStatus } });
+        socket?.emit('task:update', { projectId: room, task: { id: taskId, status: newStatus, project_id: room } });
       } catch {
-        // UX: Roll back UI & notify user instead of failing silently
-        setTasks(previousTasks);
-        broadcastLocal(previousTasks);
+        // UX: Roll back only this specific task so concurrent updates are preserved
+        setTasks(prev => {
+          const next = prev.map(t => (t.id === taskId ? { ...t, status: previousTask.status } : t));
+          broadcastLocal(next);
+          return next;
+        });
         showRollbackToast('Failed to update task status. Changes were reverted.');
       }
     }
   };
 
   const deleteTask = async (taskId: string) => {
-    const previousTasks = [...tasks];
-    const nextTasks = tasks.filter(t => t.id !== taskId);
-    setTasks(nextTasks);
-    broadcastLocal(nextTasks);
+    const deletedTask = tasks.find(t => t.id === taskId);
+    if (!deletedTask) return;
+
+    setTasks(prev => {
+      const next = prev.filter(t => t.id !== taskId);
+      broadcastLocal(next);
+      return next;
+    });
 
     if (SOCKET_URL && connected) {
       try {
-        const res = await fetch(`${SOCKET_URL}/api/tasks/${taskId}`, { method: 'DELETE' });
+        const res = await fetchWithTimeout(`${SOCKET_URL}/api/tasks/${taskId}`, { method: 'DELETE' });
         if (!res.ok) throw new Error('Server delete failed');
       } catch {
-        // UX: Restore deleted task & notify user on network/server failure
-        setTasks(previousTasks);
-        broadcastLocal(previousTasks);
+        // UX: Restore only the deleted task so concurrent changes are preserved
+        setTasks(prev => {
+          if (prev.some(t => t.id === deletedTask.id)) return prev;
+          const next = [...prev, deletedTask];
+          broadcastLocal(next);
+          return next;
+        });
         showRollbackToast('Failed to delete task. The task has been restored.');
       }
     }
@@ -183,25 +210,27 @@ export const App: React.FC = () => {
 
   const addTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTaskTitle.trim()) return;
+    const submittedTitle = newTaskTitle.trim();
+    if (!submittedTitle) return;
 
-    const previousTasks = [...tasks];
     const newTask: Task = {
       id: `task-${Date.now()}`,
-      title: newTaskTitle.trim(),
+      title: submittedTitle,
       status: 'Todo',
       priority: newPriority,
       project_id: room
     };
 
-    const nextTasks = [...tasks, newTask];
-    setTasks(nextTasks);
-    broadcastLocal(nextTasks);
+    setTasks(prev => {
+      const next = [...prev, newTask];
+      broadcastLocal(next);
+      return next;
+    });
     setNewTaskTitle('');
 
     if (SOCKET_URL && connected) {
       try {
-        const res = await fetch(`${SOCKET_URL}/api/tasks`, {
+        const res = await fetchWithTimeout(`${SOCKET_URL}/api/tasks`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(newTask)
@@ -210,9 +239,13 @@ export const App: React.FC = () => {
         const created = await res.json();
         setTasks(prev => prev.map(t => (t.id === newTask.id ? created : t)));
       } catch {
-        // UX: Revert optimistic creation & notify user on failure
-        setTasks(previousTasks);
-        broadcastLocal(previousTasks);
+        // UX: Remove only the failed optimistic task and restore the input title
+        setTasks(prev => {
+          const next = prev.filter(t => t.id !== newTask.id);
+          broadcastLocal(next);
+          return next;
+        });
+        setNewTaskTitle(prev => (prev ? prev : submittedTitle));
         showRollbackToast('Failed to create task. Changes were reverted.');
       }
     }
